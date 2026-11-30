@@ -1,23 +1,24 @@
-# ensae-prog27
+# lichess-features
 
 Recherche de parties d'échecs remarquables (du type « partie du mois » de Lichess) dans un dump mensuel de la base
-Lichess (~100 millions de parties) : filtrage, calcul d'une soixantaine de features par partie, sélection statistique
+Lichess (~90 millions de parties) : filtrage, calcul d'environ 70 features par partie, sélection statistique
 des parties atypiques, puis PU learning appris sur les parties du mois pour ne garder que 20 parties.
 
 ```
-dump Lichess (.pgn.zst, ~100 M parties)
+dump Lichess (.pgn.zst, ~90 M parties)
    │  1. filtrer_parties.py      parties exploitables (Elo ≥ 1500, 20-120 coups, décisives, évaluées)
-   │  1. analyse_features.py     ~60 features par partie + statistiques et graphiques
+   │  2. filtrer_abandons.py     abandon gardé ssi le vainqueur a >= +3 dans la position finale
+   │  2. analyse_features.py     ~70 features par partie (phase utile) + statistiques et graphiques
    ▼
 features.parquet (quelques millions de parties)
-   │  2. selection_pot.py        Mahalanobis robuste + POT, par code ECO (≥ 5 000 parties) -> base unique
+   │  2. selection_pot.py        Mahalanobis robuste orientée, à longueur égale, + POT, par code ECO -> base unique
    ▼
 base_selection.parquet (quelques milliers de candidates)
    │  3a. scraping.py            parties du mois du blog Lichess        (positifs P)
    │  3b. temoin.py              5 000 parties tirées au hasard          (non étiquetées U)
    │  3c. augmentation.py        Stockfish à profondeur fixe + features, pour P, U et les candidates
    │  3d. pu_learning.py         classifieur P contre U (Elkan-Noto) -> candidates étiquetées positives
-   │  3e. echantillon_final.py   20 parties (grandes distances + plus communes)
+   │  3e. echantillon_final.py   20 parties : score (précision, conclusion, mat), garde-fous, courtes/moyennes d'abord
    ▼
 echantillon_final.csv (20 parties)          comparaison.py : 200 parties quelconques (10 blocs de 20)
 ```
@@ -28,7 +29,7 @@ et laisse de la place pour les commentaires. Chaque script peut aussi être lanc
 ## Structure du dépôt
 
 ```
-ensae-prog27/
+lichess-features/
 ├── main.ipynb               notebook principal (toutes les étapes, tableaux, graphiques, commentaires)
 ├── README.md
 ├── requirements.txt
@@ -36,8 +37,10 @@ ensae-prog27/
 ├── src/
 │   ├── features_core.py     calcul des features d'une partie (module, ne se lance pas)
 │   ├── outils.py            chemins, lecture rapide des dumps, extraction de lignes (module)
+│   ├── correction.py        correction de l'effet de la longueur (module, étapes 2 et 3d)
 │   ├── filtrer_parties.py   étape 1 : filtrage du dump
-│   ├── analyse_features.py  étape 1 : features, statistiques, graphiques
+│   ├── filtrer_abandons.py  étape 2 : abandons conservés seulement si le vainqueur a >= +3
+│   ├── analyse_features.py  étape 2 : features, statistiques, graphiques
 │   ├── selection_pot.py     étape 2 : sélection Mahalanobis + POT
 │   ├── scraping.py          étape 3a : parties du mois
 │   ├── temoin.py            étape 3b : groupe témoin
@@ -72,7 +75,7 @@ pip install -r requirements.txt
 (Windows : version « x86-64-avx2 » pour un processeur récent), le décompresser hors du dépôt, puis indiquer son chemin :
 variable d'environnement `STOCKFISH_PATH`, variable `STOCKFISH` du notebook, ou option `--stockfish`.
 
-## Données
+## Données (restent sur votre machine)
 
 Les données ne sont jamais versionnées. Par défaut elles sont lues et écrites dans `donnees/` à la racine du dépôt ;
 pour un autre emplacement (conseillé : un disque hors OneDrive), définir la variable `LICHESS_DATA`, ou régler
@@ -86,7 +89,8 @@ Fichiers produits dans le dossier des données :
 | Étape | Fichiers |
 |---|---|
 | 1 | `parties_filtrees.parquet`, `comptes_par_tranche.csv` |
-| 1 | `resultats/features.parquet`, `resume_statistiques.csv`, `distributions_*.png`, `matrice_correlation.png`, `nuages_de_points_*.png` |
+| 2 | `parties_etape2.parquet`, `abandons_ecartes.csv`, `abandons_resume.json` |
+| 2 | `resultats/features.parquet`, `resume_statistiques.csv`, `distributions_*.png`, `matrice_correlation.png`, `nuages_de_points_*.png` |
 | 2 | `resultats/selection/base_selection.parquet` (+ `.csv`), `resume_par_groupe.csv` |
 | 3a | `pu/gotm.pgn`, `pu/gotm_index.csv` |
 | 3b | `pu/temoin.parquet` |
@@ -114,8 +118,9 @@ Depuis la racine du dépôt, dans l'ordre (le dossier des données vient de `LIC
 
 ```bash
 python src/filtrer_parties.py --dump lichess_db_standard_rated_2026-01.pgn.zst
+python src/filtrer_abandons.py                    # --stockfish <exe ou dossier> --seuil 300
 python src/analyse_features.py
-python src/selection_pot.py                       # --n-min 5000 --p-seuil 1e-3
+python src/selection_pot.py                       # --n-min 2000 --p-seuil 1e-3
 python src/scraping.py                            # internet requis
 python src/temoin.py                              # --n 5000
 python src/augmentation.py --stockfish CHEMIN     # --profondeur 12
@@ -131,6 +136,7 @@ python src/comparaison.py --dump lichess_db_standard_rated_2026-01.pgn.zst
 | Étape | Durée | Remarque |
 |---|---|---|
 | filtrer_parties | 1 à 2 h | lit tout le dump, une seule fois par mois |
+| filtrer_abandons | quelques minutes | + Stockfish pour les seules positions finales sans évaluation |
 | analyse_features | 10 min à 1 h | selon le nombre de parties retenues |
 | selection_pot | quelques minutes | |
 | scraping | quelques minutes | une requête par seconde (règles de l'API Lichess) |
@@ -138,6 +144,24 @@ python src/comparaison.py --dump lichess_db_standard_rated_2026-01.pgn.zst
 | augmentation | 1 à 3 h | Stockfish ; reprend là où il s'est arrêté |
 | pu_learning, echantillon_final | moins d'une minute | |
 | comparaison | 5 à 30 min | décompression de tout le dump |
+
+## Méthode, en bref
+
+**Sélection (étape 2).** Pour chaque code ECO d'au moins 2 000 parties, la distance de Mahalanobis robuste (covariance
+élaguée, régularisée) ramène les features à une seule mesure d'atypicité ; une loi de Pareto généralisée ajustée sur la
+queue (méthode POT) donne une p-valeur de rareté ; les parties sous `--p-seuil` sont retenues et réunies en une base.
+
+**PU learning (étape 3).** Les parties du mois sont les seuls exemples positifs connus ; le témoin est un échantillon de
+la population, non étiqueté. Méthode d'Elkan et Noto (2008) : un classifieur g(x) apprend à séparer P de U ;
+c = P(s=1 | y=1) est estimé par la moyenne de g sur les positifs non vus (validation croisée) ; une candidate est
+positive si g(x)/c ≥ 0,5. Le classifieur (régression logistique régularisée) n'utilise pas l'Elo, la longueur ni la
+fréquence de l'ouverture, pour apprendre l'intérêt de la partie et non le niveau des joueurs.
+
+**Échantillon final.** Au plus 20 parties : la moitié parmi les plus grandes raretés, l'autre moitié parmi les
+positives plus communes (réparties en tranches de rareté), au plus 3 par code ECO.
+
+**Parties du mois de janvier et février 2026.** Elles sont exclues des positifs ; celle de janvier peut servir de
+test : se trouve-t-elle dans le dump de janvier, puis parmi les candidates, puis dans les 20 parties finales ?
 
 ## Reproductibilité
 
@@ -159,3 +183,40 @@ python src/comparaison.py --dump lichess_db_standard_rated_2026-01.pgn.zst
 * Les fichiers d'`exemples/` sont synthétiques (coups joués au hasard) : ils vérifient le fonctionnement, leurs
   résultats n'ont aucun sens échiquéen.
 
+## Licence et données
+
+Ajouter ici la licence du code (par exemple MIT). Les parties de la base Lichess sont publiées sous licence CC0
+(<https://database.lichess.org>).
+
+## Biais corrigés : longueur, conclusion, précision, mat
+
+Quatre corrections limitent la préférence pour les parties longues où le vainqueur « fait tourner » l'adversaire :
+
+| Où | Quoi |
+|---|---|
+| `features_core.py` | **phase utile** : les compteurs s'arrêtent 10 coups après le moment décisif (vainqueur à ≥ 90 % de chances de gain) ; nouveaux indicateurs de **conclusion** (`duree_conversion`, `retard_mat`, `n_coups_mat_sans_progres`, `ecart_materiel_final`, `n_promotions_superflues`), de **mat** (`mat_final`, `mat_pur`, `longueur_mat_force`, `sacrifice_dans_mat`) et de **précision** (`accuracy_disputee_*`, `precision_partie`) |
+| `selection_pot.py` | features **corrigées de la longueur** (`correction.py`) et distance **orientée** (`features_core.SENS`) : seuls les écarts favorables comptent ; `--sans-orientation` et `--sans-correction-longueur` rendent le comportement d'origine |
+| `pu_learning.py` | mêmes features corrigées de la longueur (tendance estimée sur le témoin) |
+| `echantillon_final.py` | **garde-fous** et **score** calés sur les parties du mois (précision, conclusion, bonus de mat) et **quotas** de longueur (tiers de la longueur des parties du mois) ; `--sans-quotas` |
+
+Les features ayant changé, il faut relancer `analyse_features.py` puis les étapes suivantes. Les évaluations Stockfish
+de l'étape 3c restent en cache : seule la partie « features » d'`augmentation.py` est recalculée.
+
+## Abandons non justifiés
+
+`filtrer_abandons.py` (début de l'étape 2) lit `parties_filtrees.parquet` et ne conserve une partie gagnée par abandon
+(décisive, sans mat au dernier coup) **que si** l'évaluation de la position finale vaut **≥ +3 quand les blancs
+gagnent** et **≤ −3 quand les noirs gagnent** (`--seuil 300` centipions ; un mat annoncé pour le vainqueur compte
+comme suffisant). L'évaluation est celle de Lichess ; quand elle manque, la position finale est évaluée avec
+Stockfish (`--stockfish`, `--profondeur`) ; sans évaluation possible, la partie est écartée. Sorties :
+`parties_etape2.parquet` (entrée d'`analyse_features.py`), `abandons_ecartes.csv` (avec la raison),
+`abandons_resume.json`.
+
+Garde-fous : `analyse_features.py` refuse de démarrer sans `parties_etape2.parquet` ; `selection_pot.py` refuse des
+features calculées avant le dernier filtre ; `echantillon_final.py` revérifie la règle sur l'évaluation Stockfish
+de l'étape 3c et exclut toute candidate qui ne la respecte pas.
+
+## Échantillon final : priorité aux parties courtes et moyennes
+
+Classes de longueur = tiers de la longueur des parties du mois. Par défaut, `--parts 0.5,0.5,0` : 10 courtes et
+10 moyennes ; les longues ne servent qu'à compléter (après les courtes et moyennes qui passent les garde-fous).
