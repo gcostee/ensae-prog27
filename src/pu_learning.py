@@ -17,9 +17,11 @@ Méthode (Elkan et Noto, 2008, « Learning classifiers from only positive and un
 
 Classifieur par défaut : régression logistique régularisée (peu de positifs : un modèle simple généralise mieux),
 force de régularisation choisie par validation croisée (AUC). Option : --modele hgb (gradient boosting).
-Features : celles de features_core, sans les variables de contexte (elo, n_plies, rarete_ouverture : les parties
-du mois sont jouées par des joueurs bien plus forts, le modèle apprendrait le niveau et non l'intérêt) ;
-piece_mateuse est codée en indicateurs 0/1 ; transformation log signée, valeurs manquantes -> médiane, standardisation.
+Features : celles de features_core, sans les variables de contexte (elo, n_plies, n_plies_utile, rarete_ouverture :
+les parties du mois sont jouées par des joueurs bien plus forts, le modèle apprendrait le niveau et non l'intérêt) ;
+piece_mateuse est codée en indicateurs 0/1 ; transformation log signée, puis CORRECTION DE LA LONGUEUR (correction.py,
+tendance estimée sur le témoin) : exclure n_plies ne suffit pas, car les compteurs contiennent déjà la longueur ;
+valeurs manquantes -> médiane, standardisation.
 
 Diagnostics : AUC hors échantillon (P contre U), estimation de c, part du témoin qui serait étiquetée positive
 (estimation du taux de faux positifs dans une population ordinaire), coefficients du modèle.
@@ -53,25 +55,22 @@ from sklearn.linear_model import LogisticRegression, LogisticRegressionCV  # noq
 from sklearn.metrics import average_precision_score, roc_auc_score  # noqa: E402
 from sklearn.model_selection import StratifiedKFold, cross_val_predict  # noqa: E402
 from sklearn.pipeline import Pipeline  # noqa: E402
-from sklearn.preprocessing import FunctionTransformer, StandardScaler  # noqa: E402
+from sklearn.preprocessing import StandardScaler  # noqa: E402
 
 try:                                                 # permet d'importer les modules placés à côté de ce fichier
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 except NameError:
     pass
-from features_core import FEATURES_PARTIE  # noqa: E402
+from correction import ajuster_longueur, appliquer_longueur, log_longueur, log_signe  # noqa: E402
+from features_core import COLONNES_QUALITE, FEATURES_PARTIE  # noqa: E402
 from outils import DOSSIER, chemin  # noqa: E402
 
 warnings.filterwarnings("ignore", category=FutureWarning, module="sklearn")   # changements d'API annoncés
 
-CONTEXTE = ("n_plies", "elo", "rarete_ouverture")
+CONTEXTE = ("n_plies", "n_plies_utile", "elo", "rarete_ouverture")
 SEUIL = 0.5
 CS = np.logspace(-3, 1, 9)           # forces de régularisation essayées (régression logistique)
 GRAINE = 0
-
-
-def log_signe(X):
-    return np.sign(X) * np.log1p(np.abs(X))
 
 
 def matrice(df, exclure):
@@ -84,9 +83,16 @@ def matrice(df, exclure):
     return X
 
 
+def corriger(X, L, ref):
+    """Transformation log signée puis correction de la longueur, tendance estimée sur les lignes ref (témoin)."""
+    T = log_signe(X.to_numpy(dtype=float))
+    if L is not None:
+        T = appliquer_longueur(T, L, ajuster_longueur(T[ref], L[ref]))
+    return pd.DataFrame(T, columns=X.columns, index=X.index)
+
+
 def modele(nom, cv_interne, graine):
-    etapes = [("log", FunctionTransformer(log_signe)), ("imputation", SimpleImputer(strategy="median")),
-              ("standard", StandardScaler())]
+    etapes = [("imputation", SimpleImputer(strategy="median")), ("standard", StandardScaler())]
     if nom == "hgb":
         clf = HistGradientBoostingClassifier(max_depth=3, learning_rate=0.05, max_iter=200, l2_regularization=1.0,
                                              min_samples_leaf=10, random_state=graine)
@@ -129,6 +135,7 @@ def main(argv=None):
     a.add_argument("--exclure", default="", help="features à exclure, séparées par des virgules")
     a.add_argument("--plis", type=int, default=5, help="plis de la validation croisée (défaut : %(default)s)")
     a.add_argument("--graine", type=int, default=GRAINE)
+    a.add_argument("--sans-correction-longueur", action="store_true", help="ne pas corriger l'effet de la longueur")
     o = a.parse_args(argv)
 
     t0 = time.perf_counter()
@@ -145,7 +152,10 @@ def main(argv=None):
     if n_p < 5 or n_u < 20:
         sys.exit("Trop peu de parties du mois ou de parties témoin pour apprendre (au moins 5 et 20).")
     variables = [c for c in X if X.loc[pos | tem, c].nunique(dropna=True) > 1]
-    X = X[variables]
+    col_l = next((c for c in ("n_plies_utile", "n_plies") if c in df), None)
+    L = None if (o.sans_correction_longueur or col_l is None) else log_longueur(df[col_l])
+    X = corriger(X[variables], L, tem)
+    print(f"Correction de la longueur : {'oui, sur log(' + col_l + '), tendance estimée sur le témoin' if L is not None else 'non'}")
 
     # --- 1. g(x) = P(s=1|x) hors échantillon, par validation croisée stratifiée
     Xt, s = X[pos | tem], pos[pos | tem].astype(int)
@@ -168,8 +178,8 @@ def main(argv=None):
 
     rep = chemin(o.dossier, o.sortie)
     os.makedirs(rep, exist_ok=True)
-    garder = ["Site", "ECO", "Opening", "Result", "elo", "n_plies", "groupe_ref", "d2", "p_pot", "rarete",
-              "rang_groupe", "features_extremes"]
+    garder = list(dict.fromkeys(["Site", "ECO", "Opening", "Result", "elo", "groupe_ref", "d2", "p_pot", "rarete",
+                                 "rang_groupe", "features_extremes"] + COLONNES_QUALITE))
     res = df.loc[cand, [k for k in garder if k in df]].reset_index(drop=True)
     res["g"], res["p_pu"], res["positif"] = g_cand, p_cand, p_cand >= o.seuil
     res = res.sort_values("p_pu", ascending=False).reset_index(drop=True)

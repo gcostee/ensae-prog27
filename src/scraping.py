@@ -207,8 +207,12 @@ def partie_propre(g, mois, billet, source, min_plies, garder_nulles, client=None
     if (h.get("Variant", "Standard").lower() not in ("standard", "")
             or (fen and fen.split()[:4] != chess.STARTING_FEN.split()[:4])):
         return None                                                 # variante ou position de départ non standard
+    if g.errors:
+        return None                                                 # PGN mal formé (coup illisible ou illégal)
     board, sans = g.board(), []
     for coup in g.mainline_moves():
+        if not board.is_legal(coup):
+            return None                                             # ligne incohérente (chapitre d'étude édité…)
         sans.append(board.san(coup))
         board.push(coup)
     if len(sans) < min_plies:
@@ -263,7 +267,11 @@ def recuperer(client, billets, exclus, min_plies, garder_nulles):
         for source, url in sources:
             texte = client.get(url, accept="application/x-chess-pgn")
             for g in lire_pgn(texte or ""):
-                p = partie_propre(g, mois, billet, source, min_plies, garder_nulles, client)
+                try:
+                    p = partie_propre(g, mois, billet, source, min_plies, garder_nulles, client)
+                except Exception as e:                              # une partie illisible n'arrête pas la collecte
+                    print(f"    partie ignorée ({source}) : {type(e).__name__} : {str(e)[:120]}")
+                    p = None
                 if p is None:
                     continue
                 cle = hashlib.md5((" ".join(p["sans"]) + p["res"]).encode()).hexdigest()

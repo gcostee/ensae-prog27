@@ -1,9 +1,18 @@
 """
-Étape 3 : sélection des parties atypiques, code ECO par code ECO.
+Étape 2 : sélection des parties atypiques, code ECO par code ECO.
 
-Pour chaque groupe d'ouverture (code ECO) :
+Seuls les codes ECO comptant au moins --n-min parties (2 000 par défaut) sont évalués : en dessous, l'estimation
+de la covariance de dizaines de features et l'ajustement de la queue sont trop instables ; ces parties sont écartées.
+
+Pour chaque code ECO retenu :
+  0. chaque feature est corrigée de l'effet de la longueur (correction.py) : on compare les parties À LONGUEUR
+     ÉGALE, une partie longue ne paraît plus atypique par son seul volume de coups ;
   1. les dizaines de features sont ramenées à UNE métrique : la distance de Mahalanobis robuste (d²) de chaque
-     partie au centre de son groupe, en tenant compte des corrélations entre features ;
+     partie au centre de son groupe, en tenant compte des corrélations entre features. Par défaut, la distance est
+     ORIENTÉE : seuls comptent les écarts dans le sens favorable à l'intérêt de la partie (features_core.SENS :
+     plus de précision, de sacrifices validés, de retournements ; moins de gaffes, de conversion interminable…) ;
+     d² est la somme des contributions positives de ces écarts favorables (option --sans-orientation : distance
+     classique, les deux sens comptent) ;
   2. la queue de la distribution de d² est modélisée par la méthode POT (Peaks Over Threshold : loi de Pareto
      généralisée ajustée sur les dépassements d'un seuil élevé) ;
   3. chaque partie reçoit une p-valeur de rareté (probabilité qu'une partie du même groupe soit au moins
@@ -11,13 +20,15 @@ Pour chaque groupe d'ouverture (code ECO) :
 
 Entrée  : <dossier>/resultats/features.parquet (sortie de analyse_features.py)
 Sorties : <dossier>/resultats/selection/
-            parties_remarquables.csv / .parquet   parties retenues, triées par ECO puis par rareté
-            resume_par_groupe.csv                 une ligne par groupe : taille, seuil POT, forme, qualité, nb retenues
-            scores.parquet                        (option --ecrire-scores) d² et rareté de toutes les parties
+            base_selection.parquet / .csv   UNE base réunissant les parties retenues de tous les codes ECO, triée par
+                                            ECO puis par rareté, avec les coups (Moves_clean) pour l'étape 3
+            resume_par_groupe.csv           une ligne par code ECO : taille, statut, seuil POT, forme, qualité, nb retenues
+            scores.parquet                  (option --ecrire-scores) d² et rareté de toutes les parties évaluées
 
 Exemple :
     python src/selection_pot.py
     python src/selection_pot.py --p-seuil 1e-4 --exclure n_coups_roi,n_coups_sans_capture_max
+    python src/selection_pot.py --sans-orientation --sans-correction-longueur      # comportement d'origine
 
 Choix techniques (pour des millions de parties) :
   * lecture colonnaire des seules colonnes utiles ; groupes extraits par un seul tri d'entiers ;
@@ -45,7 +56,9 @@ try:                                                 # permet d'importer feature
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 except NameError:
     pass
-from features_core import FEATURES_PARTIE
+from correction import ajuster_longueur, appliquer_longueur, log_longueur, log_signe
+from features_core import FEATURES_PARTIE, SENS
+from outils import extraire_lignes
 
 RACINE = Path(__file__).resolve().parent.parent
 DOSSIER = os.environ.get("LICHESS_DATA", str(RACINE / "donnees"))
@@ -53,10 +66,11 @@ DOSSIER = os.environ.get("LICHESS_DATA", str(RACINE / "donnees"))
 # ----------------------------------------------------------------------------
 # Paramètres
 # ----------------------------------------------------------------------------
-CONTEXTE = ("n_plies", "elo", "rarete_ouverture")     # décrivent le contexte, pas l'intérêt : exclus du score
-COLONNES_ID = ("Site", "ECO", "Opening", "Result", "n_plies", "elo")   # colonnes recopiées dans la sortie
+CONTEXTE = ("n_plies", "n_plies_utile", "elo", "rarete_ouverture")   # contexte, pas intérêt : exclus du score
+COLONNES_ID = ("Site", "ECO", "Opening", "Result", "n_plies", "n_plies_utile", "elo")   # recopiées dans la sortie
+COLONNES_PARTIE = ("WhiteElo", "BlackElo", "TimeControl", "Moves_clean")  # ajoutées aux seules parties retenues
 
-N_MIN = 500          # taille minimale d'un groupe (sinon regroupé avec sa famille A-E, puis avec le reste)
+N_MIN = 2_000        # seuls les codes ECO comptant au moins N_MIN parties sont évalués (les autres sont écartés)
 Q_SEUIL = 0.95       # quantile du seuil POT (le nombre de dépassements est borné ci-dessous)
 M_MIN = 50           # nombre minimal de dépassements pour ajuster la loi de Pareto
 M_MAX_FRAC = 0.25    # au plus 25 % du groupe est considéré comme « queue »
@@ -73,15 +87,19 @@ P_PLANCHER = 1e-15   # plancher des p-valeurs (rareté maximale = 15)
 # ----------------------------------------------------------------------------
 # Distance de Mahalanobis robuste
 # ----------------------------------------------------------------------------
-def transformer(X):
-    """log1p signé : atténue les queues lourdes des compteurs, conserve le signe (min_bal_gagnant < 0…)."""
-    return np.sign(X) * np.log1p(np.abs(X))
+transformer = log_signe        # log1p signé (correction.py)
 
 
-def ajuster(T):
+def ajuster(T, L=None, sens=None):
     """Modèle robuste d'un groupe à partir d'un échantillon T (déjà transformé, avec d'éventuels NaN) :
-    centre et échelle par la médiane et la MAD, puis covariance par élagage itératif.
+    correction de la longueur L (log du nombre de demi-coups utiles ; None : pas de correction), centre et échelle
+    par la médiane et la MAD, puis covariance par élagage itératif. sens : sens favorable de chaque feature
+    (+1 / -1 / 0) pour la distance orientée (None : distance classique).
     Renvoie None si moins de 2 features varient."""
+    longueur = None
+    if L is not None:
+        longueur = ajuster_longueur(T, L)
+        T = appliquer_longueur(T, L, longueur)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)                 # colonnes entièrement NaN
         med = np.nanmedian(T, axis=0)
@@ -107,37 +125,54 @@ def ajuster(T):
         W = np.linalg.inv(np.linalg.cholesky(S)).T                      # blanchiment : (Z-mu) @ W a pour covariance I
         D = (Z - mu) @ W
         d2 = np.einsum("ij,ij->i", D, D)
-    return dict(cols=cols, med=med, ech=ech, mu=mu, W=W, S=S)
+    return dict(cols=cols, med=med, ech=ech, mu=mu, W=W, S=S, Sinv=W @ W.T, longueur=longueur,
+                sens=None if sens is None else np.asarray(sens, dtype=np.float64)[cols])
 
 
-def _standardiser(m, X):
+def _standardiser(m, X, L=None):
     A = transformer(X[:, m["cols"]].astype(np.float64))
     nan_frac = np.isnan(A).mean(axis=1)
+    if m["longueur"] is not None and L is not None:
+        A = appliquer_longueur(A, L, m["longueur"], m["cols"])
     Z = np.clip((A - m["med"]) / m["ech"], -Z_MAX, Z_MAX)
     np.nan_to_num(Z, copy=False)
     return Z, nan_frac
 
 
-def distances(m, X):
-    """d² de Mahalanobis et part de valeurs manquantes de chaque ligne de X (lignes brutes), par blocs."""
+def contributions(m, Zc):
+    """Contribution de chaque feature à d² : C_j = Zc_j (S⁻¹ Zc)_j (leur somme vaut d²). Distance orientée : seules
+    sont gardées les contributions positives des écarts dans le sens favorable (ou des features sans sens)."""
+    C = Zc * (Zc @ m["Sinv"])
+    if m["sens"] is not None:
+        s = m["sens"]
+        favorable = (s == 0) | (np.sign(Zc) == s)
+        C = np.where(favorable & (C > 0), C, 0.0)
+    return C
+
+
+def distances(m, X, L=None):
+    """d² (classique ou orientée) et part de valeurs manquantes de chaque ligne de X (lignes brutes), par blocs."""
     n = X.shape[0]
     d2, nan_frac = np.empty(n), np.empty(n)
     for a in range(0, n, CHUNK):
-        Z, nf = _standardiser(m, X[a:a + CHUNK])
-        D = (Z - m["mu"]) @ m["W"]
-        d2[a:a + CHUNK] = np.einsum("ij,ij->i", D, D)
+        Z, nf = _standardiser(m, X[a:a + CHUNK], None if L is None else L[a:a + CHUNK])
+        Zc = Z - m["mu"]
+        if m["sens"] is None:
+            D = Zc @ m["W"]
+            d2[a:a + CHUNK] = np.einsum("ij,ij->i", D, D)
+        else:
+            d2[a:a + CHUNK] = contributions(m, Zc).sum(axis=1)
         nan_frac[a:a + CHUNK] = nf
     return d2, nan_frac
 
 
-def principales_contributions(m, X, noms, k=3):
-    """Pour chaque ligne de X, les k features qui contribuent le plus à d², avec leur écart standardisé signé.
-    La contribution de la feature j est Zc_j * (S⁻¹ Zc)_j ; leur somme vaut d² (au facteur d'élagage près)."""
-    Z, _ = _standardiser(m, X)
-    Zc = Z - m["mu"]
-    C = Zc * (Zc @ np.linalg.inv(m["S"]))
+def principales_contributions(m, X, noms, L=None, k=3):
+    """Pour chaque ligne de X, les k features qui contribuent le plus à d², avec leur écart standardisé signé
+    (écart à la norme de l'ouverture, à longueur égale)."""
+    Z, _ = _standardiser(m, X, L)
+    C = contributions(m, Z - m["mu"])
     top = np.argsort(-C, axis=1)[:, :k]
-    return [", ".join(f"{noms[m['cols'][j]]}({Z[i, j]:+.1f})" for j in top[i]) for i in range(len(Z))]
+    return [", ".join(f"{noms[m['cols'][j]]}({Z[i, j]:+.1f})" for j in top[i] if C[i, j] > 0) for i in range(len(Z))]
 
 
 # ----------------------------------------------------------------------------
@@ -201,18 +236,15 @@ def pot(d2, q, m_min, methode):
 # ----------------------------------------------------------------------------
 # Groupes d'ouverture
 # ----------------------------------------------------------------------------
-def groupes_reference(codes, noms, n_min):
-    """Groupe de référence de chaque code ECO : le code lui-même s'il a au moins n_min parties, sinon sa famille
-    (« B* » : codes B trop rares regroupés), sinon « GLOBAL ». Renvoie (identifiant de groupe par partie, noms)."""
+def groupes_eligibles(codes, noms, n_min):
+    """Codes ECO conservés : ceux qui comptent au moins n_min parties. Renvoie (identifiant de groupe par partie,
+    -1 pour les parties écartées ; noms des groupes conservés ; DataFrame des codes écartés avec leur effectif)."""
     cnt = np.bincount(codes, minlength=len(noms))
-    famille = {}
-    for nom, c in zip(noms, cnt):
-        if c < n_min:
-            famille[nom[:1]] = famille.get(nom[:1], 0) + c
-    ref = [nom if c >= n_min else (nom[:1] + "*" if famille[nom[:1]] >= n_min else "GLOBAL")
-           for nom, c in zip(noms, cnt)]
-    noms_ref, inv = np.unique(np.array(ref, dtype=object), return_inverse=True)
-    return inv[codes], list(noms_ref)
+    garde = cnt >= n_min
+    nouvel_id = np.full(len(noms), -1, dtype=np.int64)
+    nouvel_id[garde] = np.arange(int(garde.sum()))
+    ecartes = pd.DataFrame({"groupe": np.array(noms, dtype=object)[~garde], "n": cnt[~garde]})
+    return nouvel_id[codes], [n for n, g in zip(noms, garde) if g], ecartes
 
 
 # ----------------------------------------------------------------------------
@@ -233,48 +265,61 @@ def charger(chemin, exclure):
     X = np.empty((t.num_rows, len(feats)), dtype=np.float32)
     for j, f in enumerate(feats):
         X[:, j] = t.column(f).to_numpy()                                # valeurs nulles -> NaN
+    col_l = next((c for c in ("n_plies_utile", "n_plies") if c in t.column_names), None)
+    L = log_longueur(t.column(col_l).to_numpy(zero_copy_only=False)) if col_l else None
     eco = pc.fill_null(t.column("ECO"), "?").dictionary_encode().combine_chunks()
-    return t, X, feats, eco.indices.to_numpy(), [str(s) for s in eco.dictionary.to_pylist()]
+    return t, X, feats, eco.indices.to_numpy(), [str(s) for s in eco.dictionary.to_pylist()], L, col_l
 
 
 # ----------------------------------------------------------------------------
 # Sélection
 # ----------------------------------------------------------------------------
 def selectionner(chemin, p_seuil=P_SEUIL, q=Q_SEUIL, m_min=M_MIN, n_min=N_MIN, exclure=(),
-                 methode="pwm", max_par_groupe=None, verbose=True):
+                 methode="pwm", max_par_groupe=None, verbose=True, oriente=True, corriger_longueur=True):
     """Renvoie (parties retenues, résumé par groupe, d², rareté de toutes les parties, table d'origine)."""
     t0 = time.perf_counter()
-    t, X, feats, codes, noms_eco = charger(chemin, exclure)
+    t, X, feats, codes, noms_eco, L, col_l = charger(chemin, exclure)
     N = X.shape[0]
-    n_min = max(n_min, 10 * len(feats))
+    if not corriger_longueur:
+        L = None
+    sens = [SENS.get(f, 0) for f in feats] if oriente else None
     if verbose:
         print(f"{N:,} parties, {len(feats)} features, {len(noms_eco)} codes ECO "
               f"(chargé en {time.perf_counter() - t0:.1f} s)")
-    gid, noms_g = groupes_reference(codes, noms_eco, n_min)
-    ordre_g = np.argsort(gid, kind="stable")
-    bornes = np.concatenate(([0], np.cumsum(np.bincount(gid, minlength=len(noms_g)))))
+        print(f"  distance {'ORIENTÉE (' + str(sum(1 for x in sens if x)) + ' features avec un sens favorable)' if oriente else 'classique'}"
+              f" ; correction de la longueur : {'oui, sur log(' + col_l + ')' if L is not None else 'non'}")
+        if n_min < 3 * len(feats):
+            print(f"  ATTENTION : n_min = {n_min} est faible devant {len(feats)} features : covariance peu fiable.")
+    gid, noms_g, ecartes = groupes_eligibles(codes, noms_eco, n_min)
+    n_ecartees = int((gid < 0).sum())
+    if verbose:
+        print(f"Codes ECO conservés (>= {n_min:,} parties) : {len(noms_g)} ; écartés : {len(ecartes)} "
+              f"({n_ecartees:,} parties, {100 * n_ecartees / max(N, 1):.1f} %)")
+    garde = np.flatnonzero(gid >= 0)
+    ordre_g = garde[np.argsort(gid[garde], kind="stable")]
+    bornes = np.concatenate(([0], np.cumsum(np.bincount(gid[garde], minlength=len(noms_g)))))
     rng = np.random.default_rng(0)
 
     d2_all = np.full(N, np.nan, dtype=np.float32)
     rar_all = np.full(N, np.nan, dtype=np.float32)
     nan_all = np.zeros(N, dtype=np.float32)
     retenues, resume = [], []
-    flags = []                                                           # (indices globaux, groupe) des retenues
 
     for g, nom in enumerate(noms_g):
         idx = ordre_g[bornes[g]:bornes[g + 1]]
         n = idx.size
         ligne = dict(groupe=nom, n=n)
-        if n < max(m_min + 10, 30):                                      # trop petit même après regroupement
+        if n < max(m_min + 10, 30):                                      # (seulement si n_min a été abaissé)
             resume.append({**ligne, "statut": "trop petit : non évalué"})
             continue
         Xg = X[idx]
-        echantillon = Xg if n <= N_AJUST else Xg[rng.choice(n, N_AJUST, replace=False)]
-        modele = ajuster(transformer(echantillon.astype(np.float64)))
+        Lg = None if L is None else L[idx]
+        tirage = slice(None) if n <= N_AJUST else rng.choice(n, N_AJUST, replace=False)
+        modele = ajuster(transformer(Xg[tirage].astype(np.float64)), None if Lg is None else Lg[tirage], sens)
         if modele is None:
             resume.append({**ligne, "statut": "features constantes : non évalué"})
             continue
-        d2, nan_frac = distances(modele, Xg)
+        d2, nan_frac = distances(modele, Xg, Lg)
         p, ordre, info = pot(d2, q, m_min, methode)
         d2_all[idx], rar_all[idx], nan_all[idx] = d2, -np.log10(p), nan_frac
 
@@ -282,7 +327,7 @@ def selectionner(chemin, p_seuil=P_SEUIL, q=Q_SEUIL, m_min=M_MIN, n_min=N_MIN, e
         if max_par_groupe and ok.size > max_par_groupe:                  # option : ne garder que les plus rares
             ok = ok[np.argsort(p[ok])[:max_par_groupe]]
         if ok.size:
-            contrib = principales_contributions(modele, Xg[ok], feats)
+            contrib = principales_contributions(modele, Xg[ok], feats, None if Lg is None else Lg[ok])
             retenues.append(pd.DataFrame({
                 "idx": idx[ok], "groupe_ref": nom, "n_groupe": n, "d2": d2[ok], "p_pot": p[ok],
                 "rarete": -np.log10(p[ok]), "rang_groupe": n - np.searchsorted(ordre, d2[ok], side="right") + 1,
@@ -291,13 +336,21 @@ def selectionner(chemin, p_seuil=P_SEUIL, q=Q_SEUIL, m_min=M_MIN, n_min=N_MIN, e
                        "xi": info["xi"], "sigma": info["sigma"], "ks": info["ks"], "n_retenues": int(ok.size),
                        "n_attendues_hasard": round(n * p_seuil, 2)})
 
-    resume = pd.DataFrame(resume)
+    resume = pd.concat([pd.DataFrame(resume),
+                        ecartes.assign(statut=f"écarté : moins de {n_min:,} parties")], ignore_index=True)
+
+    # --- jonction : les parties retenues de chaque code ECO réunies en UNE base
     if retenues:
         sel = pd.concat(retenues, ignore_index=True)
-        origine = t.select([c for c in COLONNES_ID if c in t.column_names]).take(pa.array(sel["idx"].to_numpy()))
-        sel = pd.concat([origine.to_pandas().reset_index(drop=True), sel.drop(columns="idx")], axis=1)
+        idx = sel["idx"].to_numpy()
+        origine = t.select([c for c in COLONNES_ID if c in t.column_names]).take(pa.array(idx)).to_pandas()
+        partie = extraire_lignes(chemin, idx, COLONNES_PARTIE)               # coups lus pour les seules retenues
+        sel = pd.concat([origine, partie, sel.drop(columns="idx").reset_index(drop=True)], axis=1)
         tri = ["ECO", "rarete"] if "ECO" in sel else ["groupe_ref", "rarete"]
         sel = sel.sort_values(tri, ascending=[True, False]).reset_index(drop=True)
+        if "Moves_clean" not in sel:
+            print("  ATTENTION : colonne Moves_clean absente de features.parquet (GARDER_COUPS=False ?) : "
+                  "augmentation.py retrouvera les coups dans parties_filtrees.parquet.")
     else:
         sel = pd.DataFrame()
     if verbose:
@@ -317,26 +370,38 @@ def main(argv=None):
     p.add_argument("--p-seuil", type=float, default=P_SEUIL, help="p-valeur de rareté maximale (défaut : %(default)s)")
     p.add_argument("--q", type=float, default=Q_SEUIL, help="quantile du seuil POT (défaut : %(default)s)")
     p.add_argument("--m-min", type=int, default=M_MIN, help="dépassements minimaux (défaut : %(default)s)")
-    p.add_argument("--n-min", type=int, default=N_MIN, help="taille minimale d'un groupe (défaut : %(default)s)")
+    p.add_argument("--n-min", type=int, default=N_MIN,
+                   help="effectif minimal d'un code ECO pour être évalué (défaut : %(default)s)")
     p.add_argument("--exclure", default="", help="features à exclure du score, séparées par des virgules")
     p.add_argument("--ajustement", choices=["pwm", "mle"], default="pwm", help="estimateur de la loi de Pareto")
     p.add_argument("--max-par-groupe", type=int, default=None, help="au plus N parties retenues par groupe")
     p.add_argument("--ecrire-scores", action="store_true", help="écrire aussi d² et la rareté de toutes les parties")
+    p.add_argument("--sans-orientation", action="store_true",
+                   help="distance de Mahalanobis classique (écarts dans les deux sens)")
+    p.add_argument("--sans-correction-longueur", action="store_true", help="ne pas corriger l'effet de la longueur")
     a = p.parse_args(argv)
 
     chemin = os.path.join(a.dossier, a.fichier)
     if not os.path.exists(chemin):
         sys.exit(f"Parquet introuvable : {chemin}\nLancez d'abord src/analyse_features.py, ou précisez --dossier / --fichier.")
+    etape2 = os.path.join(a.dossier, "parties_etape2.parquet")         # sortie de filtrer_abandons.py
+    if not os.path.exists(etape2):
+        print("ATTENTION : parties_etape2.parquet introuvable : le filtre des abandons (filtrer_abandons.py) "
+              "n'a pas été appliqué avant le calcul des features.")
+    elif os.path.getmtime(etape2) > os.path.getmtime(chemin):
+        sys.exit(f"{a.fichier} est plus ancien que parties_etape2.parquet : les features ont été calculées AVANT le "
+                 "dernier filtre des abandons et contiennent des parties écartées.\nRelancez d'abord "
+                 "src/analyse_features.py (LANCER['features'] = True dans le notebook).")
     sortie = os.path.join(a.dossier, a.sortie)
     os.makedirs(sortie, exist_ok=True)
 
     sel, resume, d2, rar, t = selectionner(
         chemin, a.p_seuil, a.q, a.m_min, a.n_min, [s for s in a.exclure.split(",") if s], a.ajustement,
-        a.max_par_groupe)
+        a.max_par_groupe, oriente=not a.sans_orientation, corriger_longueur=not a.sans_correction_longueur)
 
     resume.to_csv(os.path.join(sortie, "resume_par_groupe.csv"), index=False)
-    sel.to_csv(os.path.join(sortie, "parties_remarquables.csv"), index=False)
-    sel.to_parquet(os.path.join(sortie, "parties_remarquables.parquet"))
+    sel.to_parquet(os.path.join(sortie, "base_selection.parquet"))
+    sel.drop(columns=["Moves_clean"], errors="ignore").to_csv(os.path.join(sortie, "base_selection.csv"), index=False)
     if a.ecrire_scores:
         cols = [c for c in ("Site", "ECO") if c in t.column_names]
         sc = t.select(cols).to_pandas()
@@ -345,13 +410,17 @@ def main(argv=None):
 
     pd.set_option("display.width", 200, "display.max_rows", 60, "display.max_colwidth", 80)
     evalues = resume[resume["statut"] == "ok"]
-    print(f"\n{len(evalues)} groupes évalués sur {len(resume)} ; {len(sel):,} parties retenues "
-          f"(p <= {a.p_seuil:g}).")
+    if evalues.empty:
+        print(resume.to_string(index=False))
+        sys.exit(f"\nAucun code ECO n'a été évalué (aucun n'atteint --n-min = {a.n_min:,} parties, ou groupes trop "
+                 "petits) : abaissez --n-min (P['n_min'] dans le notebook).")
+    print(f"\n{len(evalues)} codes ECO évalués ; {len(sel):,} parties retenues (p <= {a.p_seuil:g}), "
+          f"réunies dans base_selection.parquet.")
     douteux = evalues[evalues["ks"] > 0.15]
     if len(douteux):
         print(f"Ajustement de la queue douteux (KS > 0,15) pour : {', '.join(douteux['groupe'])}")
     if len(sel):
-        print("\nParties retenues par groupe (les 15 premiers) :")
+        print("\nParties retenues par code ECO (les 15 premiers) :")
         print(evalues.sort_values("n_retenues", ascending=False)[
             ["groupe", "n", "n_depassements", "xi", "ks", "n_retenues", "n_attendues_hasard"]].head(15)
             .round(3).to_string(index=False))

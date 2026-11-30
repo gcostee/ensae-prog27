@@ -48,7 +48,8 @@ from features_core import DECIMALES, FEATURES_PARTIE, MANQ_MAX, SENT, nb_demi_co
 # Dossier des données : variable d'environnement LICHESS_DATA, sinon <racine du dépôt>/donnees
 RACINE = Path(__file__).resolve().parent.parent
 DOSSIER = os.environ.get("LICHESS_DATA", str(RACINE / "donnees"))
-FICHIER = "parties_filtrees.parquet"
+FICHIER = "parties_etape2.parquet"         # sortie de filtrer_abandons.py (étape 2, abandons suspects retirés)
+FICHIER_ETAPE1 = "parties_filtrees.parquet"  # sortie de l'étape 1 (avant le filtre des abandons)
 N = None                     # nombre de parties traitées ; None = toute la base
 COL_COUPS = "Moves_clean"
 COL_EVALS = "Evals"
@@ -73,7 +74,7 @@ SHOW = False                 # True : ouvre les figures à l'écran (option --sh
 
 # Groupes de features (l'ordre est celui des graphiques, des matrices et des nuages)
 GROUPES_MAT = {
-    "A. Complexité de la partie": ["n_plies", "elo", "rarete_ouverture"],
+    "A. Complexité de la partie": ["n_plies", "n_plies_utile", "elo", "rarete_ouverture"],
     "B. Combats et fluctuations matérielles": [
         "n_captures", "n_changements_signe", "amplitude_bal",
         "min_bal_gagnant", "n_plies_deficit", "remontada"],
@@ -87,7 +88,8 @@ GROUPES_MAT = {
 }
 GROUPES_EVAL = {
     "F. Précision du jeu (évaluation)": [
-        "acpl_gagnant", "acpl_perdant", "accuracy_gagnant", "accuracy_perdant", "part_fautes_perdant"],
+        "acpl_gagnant", "acpl_perdant", "accuracy_gagnant", "accuracy_perdant", "part_fautes_perdant",
+        "accuracy_disputee_gagnant", "accuracy_disputee_perdant", "precision_partie"],
     "G. Erreurs et gaffes (évaluation)": [
         "n_gaffes_gagnant", "n_gaffes_perdant", "n_fautes_gagnant", "n_fautes_perdant", "perte_max_gagnant"],
     "H. Meilleurs coups et coups brillants": [
@@ -104,6 +106,10 @@ GROUPES_EVAL = {
         "n_brillants_avec_sacrifice", "n_plies_mat_gagnant", "mat_max_annonce"],
     "L. Phases de la partie (évaluation)": [
         "eval_sortie_ouverture", "acpl_gagnant_milieu", "acpl_gagnant_fin", "n_gaffes_fin"],
+    "N. Conclusion de la partie": [
+        "duree_conversion", "part_conversion", "n_coups_mat_sans_progres", "retard_mat", "ecart_materiel_final",
+        "n_promotions_superflues"],
+    "O. Qualité du mat": ["mat_final", "mat_pur", "longueur_mat_force", "sacrifice_dans_mat"],
 }
 GROUPES = {**GROUPES_MAT, **GROUPES_EVAL}
 GROUPE_MATEUSE = "M. Pièce mateuse (indicateurs 0/1)"     # groupe ajouté dans la corrélation seulement
@@ -120,7 +126,7 @@ NUAGES_EVAL = [
     "acpl_gagnant", "acpl_perdant", "accuracy_gagnant", "n_gaffes_gagnant", "n_gaffes_perdant",
     "part_fautes_perdant", "n_meilleurs_gagnant_apres10", "serie_meilleurs_gagnant", "n_brillants_gagnant",
     "win_min_gagnant", "n_changements_signe_eval", "swing_max", "variation_totale", "ply_decisif_rel",
-    "n_plies_sacrifice_valide",
+    "n_plies_sacrifice_valide", "precision_partie", "duree_conversion", "retard_mat",
 ]
 NUAGES = [("matériel et structure", MATERIEL_NUM, "nuages_de_points_materiel.png"),
           ("évaluation", NUAGES_EVAL, "nuages_de_points_evaluation.png")]
@@ -601,6 +607,9 @@ def _executer(dossier, fichier, n, sortie, t_debut, chrono):
     rep = os.path.join(dossier, sortie)
     os.makedirs(rep, exist_ok=True)
     chemin_parquet = os.path.join(dossier, fichier)
+    if not os.path.exists(chemin_parquet) and fichier == FICHIER:
+        sys.exit(f"{chemin_parquet} introuvable : lancez d'abord src/filtrer_abandons.py (abandons non justifiés "
+                 f"retirés). Pour travailler malgré tout sur toutes les parties : --fichier {FICHIER_ETAPE1}")
     pf = pq.ParquetFile(chemin_parquet)
     total = pf.metadata.num_rows if n is None else min(n, pf.metadata.num_rows)
     rep_blocs = os.path.join(rep, f"blocs_{signature_calcul(chemin_parquet, total)}")
@@ -696,7 +705,7 @@ def cli(argv=None):
     global BLOC_LECTURE, SHOW
     p = argparse.ArgumentParser(description="Calcule les features, enregistre le tableau, produit statistiques et graphiques.")
     p.add_argument("--dossier", default=DOSSIER, help="dossier des données (défaut : %(default)s)")
-    p.add_argument("--fichier", default=FICHIER, help="parquet produit par filtrer_parties.py (défaut : %(default)s)")
+    p.add_argument("--fichier", default=FICHIER, help="parquet d'entrée : sortie de filtrer_abandons.py (défaut : %(default)s)")
     p.add_argument("--sortie", default=SORTIE, help="sous-dossier des résultats (défaut : %(default)s)")
     p.add_argument("--n", type=int, default=N, help="nombre de parties traitées (défaut : toutes)")
     p.add_argument("--bloc-lecture", type=int, default=BLOC_LECTURE, help="parties par bloc (défaut : %(default)s)")

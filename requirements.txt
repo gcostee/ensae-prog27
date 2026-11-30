@@ -11,6 +11,6 @@ requests>=2.31
 # Notebook main.ipynb (VS Code ou Jupyter)
 ipykernel>=6.25
 # Tests (facultatif)
-pytest>=7
+
 
 # Hors pip : Stockfish (https://stockfishchess.org/download/), voir README.

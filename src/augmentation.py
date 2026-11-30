@@ -33,6 +33,8 @@ import glob
 import hashlib
 import os
 import shutil
+import zipfile
+from pathlib import Path
 import sys
 import time
 from array import array
@@ -52,12 +54,14 @@ try:                                                 # permet d'importer les mod
 except NameError:
     pass
 from features_core import ECHEC, FEATURES_PARTIE, features_partie
-from outils import DOSSIER, chemin, extraire_lignes
+from outils import DOSSIER, RACINE, chemin, extraire_lignes
 
 PROFONDEUR = 12
 HASH_MO = 64                 # table de transposition par moteur
 TAILLE_TACHE = 20            # parties par tâche envoyée à un moteur
 LOT_CACHE = 200              # parties par fichier de cache
+DELAI_MOTEUR = 180           # s : démarrage et réglage d'un moteur (machine chargée, antivirus, OneDrive…)
+ESSAIS_DEMARRAGE = 3         # tentatives de démarrage d'un moteur avant d'abandonner la tâche
 META_CANDIDATS = ["groupe_ref", "n_groupe", "d2", "p_pot", "rarete", "rang_groupe", "features_extremes"]
 
 
@@ -143,10 +147,20 @@ def _init(chemin_sf, profondeur, hash_mo):
 
 
 def _demarrer():
+    """Démarre le moteur du processus. Délai large (DELAI_MOTEUR) et plusieurs tentatives : quand tous les cœurs
+    sont occupés, le lancement d'un moteur peut dépasser les 10 s accordées par défaut par python-chess."""
     global _MOTEUR
     chemin_sf, _, hash_mo = _PARAMS
-    _MOTEUR = chess.engine.SimpleEngine.popen_uci(chemin_sf)
-    _MOTEUR.configure({"Threads": 1, "Hash": hash_mo})
+    for essai in range(ESSAIS_DEMARRAGE):
+        try:
+            _MOTEUR = chess.engine.SimpleEngine.popen_uci(chemin_sf, timeout=DELAI_MOTEUR)
+            _MOTEUR.configure({"Threads": 1, "Hash": hash_mo})
+            return
+        except Exception:
+            _fermer()
+            if essai == ESSAIS_DEMARRAGE - 1:
+                raise
+            time.sleep(5 * (essai + 1))
 
 
 def _fermer():
@@ -197,7 +211,10 @@ def evaluer(coups, id_partie):
 def traiter_tache(tache):
     """tache : liste de (clé, coups). Renvoie une liste de (clé, évaluations ou None, message d'erreur)."""
     sortie = []
-    _demarrer()
+    try:
+        _demarrer()
+    except Exception as e:                                           # moteur impossible à lancer : tâche reportée
+        return [(k, None, f"moteur : démarrage impossible ({e!r})"[:200]) for k, _ in tache]
     try:
         _evaluer_tache(tache, sortie)
     finally:
@@ -211,9 +228,14 @@ def _evaluer_tache(tache, sortie):
             try:
                 sortie.append((k, evaluer(coups, k), ""))
                 break
-            except (chess.engine.EngineTerminatedError, chess.engine.EngineError) as e:
-                _fermer()                                            # moteur arrêté : on le relance une fois
-                _demarrer()
+            except (chess.engine.EngineTerminatedError, chess.engine.EngineError, TimeoutError) as e:
+                _fermer()                                            # moteur arrêté ou muet : relancé une fois
+                try:
+                    _demarrer()
+                except Exception as e2:                              # reste de la tâche reporté
+                    deja = {x[0] for x in sortie}
+                    sortie.extend((k2, None, f"moteur : {e2!r}"[:200]) for k2, _ in tache if k2 not in deja)
+                    return
                 if essai:
                     sortie.append((k, None, f"moteur : {e!r}"[:200]))
             except Exception as e:                                   # coup illisible, etc.
@@ -229,6 +251,7 @@ def lire_cache(rep):
     if not fichiers:
         return {}, 0
     t = pa.concat_tables([pq.read_table(f) for f in fichiers]).to_pandas()
+    t = t[~t["erreur"].fillna("").str.startswith("moteur")]          # échecs du moteur : à refaire
     return dict(zip(t["cle"], zip(t["evals"], t["erreur"]))), len(fichiers)
 
 
@@ -253,16 +276,22 @@ def analyser(df, chemin_sf, profondeur, workers, rep_cache):
     if not a_faire:
         return cache
     taches = [a_faire[i:i + TAILLE_TACHE] for i in range(0, len(a_faire), TAILLE_TACHE)]
-    tampon, numero, faites, t0 = [], n_fichiers, 0, time.perf_counter()
+    tampon, numero, faites, t0, echecs_moteur = [], n_fichiers, 0, time.perf_counter(), 0
     with ProcessPoolExecutor(max_workers=workers, initializer=_init,
                              initargs=(chemin_sf, profondeur, HASH_MO)) as ex:
-        futurs = [ex.submit(traiter_tache, t) for t in taches]
+        futurs = {ex.submit(traiter_tache, t): t for t in taches}
         for f in as_completed(futurs):
-            res = f.result()
-            tampon.extend(res)
+            try:
+                res = f.result()
+            except Exception as e:                                   # tâche perdue : ses parties seront refaites
+                res = [(k, None, f"moteur : {e!r}"[:200]) for k, _ in futurs[f]]
             faites += len(res)
             for k, ev, err in res:
+                if err.startswith("moteur"):                         # pas mis en cache : refait au prochain lancement
+                    echecs_moteur += 1
+                    continue
                 cache[k] = (ev, err)
+                tampon.append((k, ev, err))
             if len(tampon) >= LOT_CACHE:
                 ecrire_cache(rep_cache, numero, tampon)
                 numero, tampon = numero + 1, []
@@ -272,18 +301,79 @@ def analyser(df, chemin_sf, profondeur, workers, rep_cache):
                       f"écoulé {fmt(dt)} | reste ~{fmt(dt / faites * (len(a_faire) - faites))}")
     if tampon:
         ecrire_cache(rep_cache, numero, tampon)
+    if echecs_moteur:
+        sys.exit(f"\n{echecs_moteur:,} parties n'ont pas pu être évaluées (moteur bloqué ou trop lent à démarrer). "
+                 "Les autres sont en cache : relancez simplement la cellule (ou le script), seules ces parties "
+                 "seront évaluées. Si cela se répète, réduisez le nombre de moteurs avec --workers.")
     return cache
 
 
 # ----------------------------------------------------------------------------
 # Programme principal
 # ----------------------------------------------------------------------------
+def _executables(dossier):
+    """Exécutables stockfish* d'un dossier et de ses sous-dossiers (le .exe sous Windows)."""
+    res = []
+    for q in Path(dossier).rglob("stockfish*"):
+        if not q.is_file():
+            continue
+        if os.name == "nt":
+            if q.suffix.lower() == ".exe":
+                res.append(q)
+        elif q.suffix in ("", ".exe"):                   # binaire Linux/macOS (droit d'exécution ajouté ensuite)
+            res.append(q)
+    return sorted(res, key=lambda q: ("avx2" not in q.name, len(str(q))))      # la version avx2 en premier
+
+
+def _depuis_dossier(dossier):
+    """Exécutable trouvé dans le dossier ; si seule l'archive .zip téléchargée est là, elle est décompressée."""
+    trouves = _executables(dossier)
+    if not trouves:
+        for z in sorted(Path(dossier).rglob("stockfish*.zip")):
+            print(f"Décompression de {z} ...")
+            with zipfile.ZipFile(z) as f:
+                f.extractall(z.parent)
+        trouves = _executables(dossier)
+    if trouves and os.name != "nt":
+        os.chmod(trouves[0], os.stat(trouves[0]).st_mode | 0o111)
+    return str(trouves[0]) if trouves else None
+
+
+def verifier_stockfish(chemin_sf):
+    """Lance le moteur une fois pour vérifier qu'il démarre (version incompatible avec le processeur, fichier bloqué…)."""
+    try:
+        moteur = chess.engine.SimpleEngine.popen_uci(chemin_sf, timeout=30)
+        nom = moteur.id.get("name", "Stockfish")
+        moteur.quit()
+        return nom
+    except Exception as e:
+        sys.exit(f"Stockfish trouvé ({chemin_sf}) mais impossible de le lancer : {type(e).__name__} : {e}\n"
+                 "Causes fréquentes : version « avx2 » non supportée par le processeur (prendre la version "
+                 "« x86-64 » ou « sse41-popcnt »), fichier encore en ligne dans OneDrive (clic droit > Toujours "
+                 "conserver sur cet appareil), ou blocage par l'antivirus.")
+
+
 def trouver_stockfish(indique):
-    for c in (indique, os.environ.get("STOCKFISH_PATH"), shutil.which("stockfish"), shutil.which("stockfish.exe")):
-        if c and os.path.isfile(c):
+    """Chemin de l'exécutable Stockfish. Ordre : --stockfish, STOCKFISH_PATH (fichier ou dossier : un dossier est
+    fouillé, sous-dossiers compris), dossier « stockfish » dans le dépôt ou à côté du dépôt, puis le PATH."""
+    essais = [c for c in (indique, os.environ.get("STOCKFISH_PATH")) if c]
+    essais += [str(RACINE / "stockfish"), str(RACINE.parent / "stockfish")]
+    for c in essais:
+        c = os.path.expandvars(os.path.expanduser(c.strip().strip('"')))
+        if os.path.isfile(c):
             return c
-    sys.exit("Stockfish introuvable. Téléchargez-le (https://stockfishchess.org/download/) puis indiquez le chemin de "
-             "l'exécutable avec --stockfish ou la variable d'environnement STOCKFISH_PATH.")
+        if os.path.isdir(c):
+            exe = _depuis_dossier(c)
+            if exe:
+                return exe
+    for c in (shutil.which("stockfish"), shutil.which("stockfish.exe")):
+        if c:
+            return c
+    detail = "".join(f"\n  - {c} : {'dossier sans exécutable stockfish' if os.path.isdir(c) else 'introuvable'}"
+                     for c in essais)
+    sys.exit("Stockfish introuvable. Chemins essayés :" + detail
+             + "\nTéléchargez-le (https://stockfishchess.org/download/), décompressez-le, puis indiquez le fichier .exe "
+               "ou le dossier qui le contient avec --stockfish ou la variable STOCKFISH_PATH.")
 
 
 def main(argv=None):
@@ -304,6 +394,7 @@ def main(argv=None):
 
     t0 = time.perf_counter()
     chemin_sf = trouver_stockfish(o.stockfish)
+    print(f"Moteur : {verifier_stockfish(chemin_sf)}")
     df = charger_groupes(o)
     print(f"Parties à traiter : {df['source'].value_counts().to_dict()}")
     print(f"Stockfish : {chemin_sf} | profondeur {o.profondeur} | {o.workers} moteur(s) en parallèle")
